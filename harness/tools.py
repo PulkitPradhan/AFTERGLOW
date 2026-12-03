@@ -9,6 +9,7 @@ import subprocess
 from typing import Any, Callable
 
 from harness.permissions import PermissionPolicy
+from harness.skills import Skill, render_skill
 
 MAX_TOOL_OUTPUT_CHARS = 10_000
 REDACTED_ENV_KEYS = frozenset(
@@ -328,14 +329,45 @@ def make_run_command_tool(workspace: Path, command_timeout: float = 30.0) -> Too
     )
 
 
+def make_use_skill_tool(skills: dict[str, Skill]) -> ToolSpec:
+    """Create the lazy skill-loading tool (read-only, no approval required)."""
+
+    def handle_use_skill(args: dict[str, Any]) -> str:
+        name = args["name"].strip()
+        skill = skills.get(name)
+        if skill is None:
+            available = ", ".join(sorted(skills)) if skills else "(none)"
+            return f"Error: unknown skill '{name}'. Available skills: {available}"
+        return truncate_output(render_skill(skill))
+
+    return ToolSpec(
+        name="use_skill",
+        description="Load the full instructions and folder path for a named skill.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Exact name of the skill to load.",
+                }
+            },
+            "required": ["name"],
+        },
+        handler=handle_use_skill,
+        requires_approval=False,
+    )
+
+
 def build_default_registry(
     workspace: Path,
     permission_policy: PermissionPolicy | None = None,
     command_timeout: float = 30.0,
+    skills: dict[str, Skill] | None = None,
 ) -> ToolRegistry:
     """Create a ToolRegistry populated with the core tools."""
     registry = ToolRegistry(permission_policy=permission_policy)
     registry.register(make_read_file_tool(workspace))
     registry.register(make_write_file_tool(workspace))
     registry.register(make_run_command_tool(workspace, command_timeout=command_timeout))
+    registry.register(make_use_skill_tool(skills or {}))
     return registry
