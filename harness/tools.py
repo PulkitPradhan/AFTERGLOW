@@ -231,13 +231,19 @@ def make_read_file_tool(workspace: Path) -> ToolSpec:
             return f"Error: {exc}"
         if not target.exists():
             return f"Error: file not found: {rel_path}"
-        if target.is_dir():
-            return f"Error: path is a directory, not a file: {rel_path}"
+        if not target.is_file():
+            return f"Error: path is not a regular file: {rel_path}"
         try:
-            content = target.read_text(encoding="utf-8", errors="replace")
+            with target.open(encoding="utf-8", errors="replace") as stream:
+                content = stream.read(MAX_TOOL_OUTPUT_CHARS + 1)
         except OSError as exc:
             return f"Error reading file '{rel_path}': {exc}"
-        return truncate_output(content)
+        if len(content) > MAX_TOOL_OUTPUT_CHARS:
+            return (
+                content[:MAX_TOOL_OUTPUT_CHARS]
+                + f"\n\n[output truncated, showing first {MAX_TOOL_OUTPUT_CHARS} chars]"
+            )
+        return content
 
     return ToolSpec(
         name="read_file",
@@ -267,8 +273,8 @@ def make_write_file_tool(workspace: Path) -> ToolSpec:
             target = resolve_workspace_path(workspace, rel_path)
         except ValueError as exc:
             return f"Error: {exc}"
-        if target.exists() and target.is_dir():
-            return f"Error: target path is a directory: {rel_path}"
+        if target.exists() and not target.is_file():
+            return f"Error: target path is not a regular file: {rel_path}"
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             with open(target, "w", encoding="utf-8", newline="\n") as fh:
