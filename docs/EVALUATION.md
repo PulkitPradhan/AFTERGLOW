@@ -27,4 +27,6 @@ The [runtime-events baseline](https://github.com/PulkitPradhan/AFTERGLOW/commit/
 - Provider interoperability requires a real endpoint and model with tool support. The mock suite validates the wire protocol under controlled responses.
 - The context threshold is heuristic. A large system prompt, active user message or retained tool batch can exceed it.
 - Approval gates shell execution, which has ordinary OS permissions. File path checks resolve symlinks at check time. Command output is captured before truncation, and descendant cleanup has POSIX process-group semantics.
-- Runtime observers are in-process and synchronous. The CLI has no built-in event exporter.
+- Concurrent filesystem changes between path validation and file open remain a confinement risk. The independent audit identified this from source inspection.
+- Slash commands initialize provider configuration first. The `use_skill` tool truncates long skill bodies at the tool output limit. Direct slash invocation retains the full body.
+- Runtime observers are in-process and synchronous and receive shared event metadata. The CLI has no built-in event exporter.
