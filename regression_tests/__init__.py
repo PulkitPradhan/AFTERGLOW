@@ -1,0 +1,1 @@
+"""AFTERGLOW regression test suite."""
