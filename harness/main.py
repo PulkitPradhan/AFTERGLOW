@@ -9,12 +9,18 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from harness.agent import AgentRuntime, MaxStepsExceededError, build_system_prompt  # noqa: E402
+from harness.agent import (  # noqa: E402
+    AgentRuntime,
+    ExecutionBudget,
+    MaxStepsExceededError,
+    build_system_prompt,
+)
 from harness.config import load_config  # noqa: E402
+from harness.context import estimate_tokens, load_project_instructions  # noqa: E402
 from harness.llm import LLMClient, LLMError, TokenUsage  # noqa: E402
 from harness.permissions import PermissionPolicy  # noqa: E402
 from harness.skills import Skill, discover_skills, render_skill  # noqa: E402
-from harness.tools import build_default_registry  # noqa: E402
+from harness.tools import ToolRegistry, build_default_registry  # noqa: E402
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -48,14 +54,61 @@ def _print_usage(usage: TokenUsage, err: TextIO = sys.stderr) -> None:
 
 def _print_help(skills: dict[str, Skill], out: TextIO = sys.stdout) -> None:
     print("Commands:", file=out)
-    print("  /help   Show available commands and skills", file=out)
-    print("  /clear  Reset conversation history", file=out)
-    print("  /exit   Exit the harness", file=out)
+    print("  /help     Show available commands and skills", file=out)
+    print("  /clear    Reset conversation history", file=out)
+    print("  /tokens   Show estimated context token usage", file=out)
+    print("  /compact  Compact earlier conversation history", file=out)
+    print("  /exit     Exit the harness", file=out)
     if skills:
         print("Skills:", file=out)
         for name in sorted(skills):
             desc = skills[name].description or "No description."
             print(f"  /{name}  - {desc}", file=out)
+
+
+def _make_subagent_runner(
+    client: LLMClient,
+    registry_holder: dict[str, ToolRegistry],
+    system_prompt: str,
+    context_limit: int,
+    budget: ExecutionBudget,
+):
+    active_depth = {"value": 0}
+
+    def run_subagent(task: str) -> str:
+        if active_depth["value"] > 0:
+            return "Error: recursive subagent execution is not permitted."
+        registry = registry_holder["registry"]
+        allowed = {
+            schema["function"]["name"]
+            for schema in registry.schemas(exclude={"run_subagent"})
+        }
+        sub_system = (
+            f"{system_prompt}\n\n"
+            "You are running as an isolated subagent. Complete the assigned task "
+            "and reply concisely with only the final result."
+        )
+        active_depth["value"] += 1
+        try:
+            child = AgentRuntime(
+                client=client,
+                registry=registry,
+                system_prompt=sub_system,
+                max_steps=15,
+                allowed_tools=allowed,
+                context_limit=context_limit,
+                budget=budget,
+                on_usage=lambda u: _print_usage(u),
+            )
+            return child.run_turn(task).reply
+        except MaxStepsExceededError as exc:
+            return f"Error: subagent budget exceeded: {exc}"
+        except LLMError as exc:
+            return f"Error: subagent LLM failure: {exc}"
+        finally:
+            active_depth["value"] -= 1
+
+    return run_subagent
 
 
 def _handle_slash_command(
@@ -80,6 +133,17 @@ def _handle_slash_command(
         return "continue", None, 0
     if cmd_name == "help":
         _print_help(skills, out=out)
+        return "continue", None, 0
+    if cmd_name == "tokens":
+        est = estimate_tokens(runtime.messages)
+        print(f"Estimated context tokens: ~{est} / {runtime.context_limit}", file=out)
+        return "continue", None, 0
+    if cmd_name == "compact":
+        compacted = runtime.compact_now(force=True)
+        print(
+            "Conversation compacted." if compacted else "Nothing to compact yet.",
+            file=out,
+        )
         return "continue", None, 0
     if cmd_name in skills:
         return "run", render_skill(skills[cmd_name], rest.strip()), 0
@@ -136,22 +200,42 @@ def run_cli(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     config = load_config(auto_approve=args.yes)
     skills = discover_skills(config.workspace)
+    project_instructions = load_project_instructions(config.workspace)
+    system_prompt = build_system_prompt(
+        skills=skills,
+        project_instructions=project_instructions,
+    )
+
     client = LLMClient(
         base_url=config.base_url,
         api_key=config.api_key,
         model=config.model,
     )
     policy = PermissionPolicy(auto_approve=config.auto_approve)
+    budget = ExecutionBudget(max_requests=40)
+    registry_holder: dict[str, ToolRegistry] = {}
+    subagent_runner = _make_subagent_runner(
+        client=client,
+        registry_holder=registry_holder,
+        system_prompt=system_prompt,
+        context_limit=config.context_limit,
+        budget=budget,
+    )
     registry = build_default_registry(
         config.workspace,
         permission_policy=policy,
         command_timeout=config.command_timeout,
         skills=skills,
+        subagent_runner=subagent_runner,
     )
+    registry_holder["registry"] = registry
+
     runtime = AgentRuntime(
         client=client,
         registry=registry,
-        system_prompt=build_system_prompt(skills=skills),
+        system_prompt=system_prompt,
+        context_limit=config.context_limit,
+        budget=budget,
         on_usage=lambda u: _print_usage(u),
     )
 

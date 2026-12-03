@@ -358,11 +358,44 @@ def make_use_skill_tool(skills: dict[str, Skill]) -> ToolSpec:
     )
 
 
+def make_run_subagent_tool(
+    subagent_runner: Callable[[str], str],
+) -> ToolSpec:
+    """Create the isolated sequential subagent tool (no approval required; inherits child restrictions)."""
+
+    def handle_run_subagent(args: dict[str, Any]) -> str:
+        task = args["task"].strip()
+        if not task:
+            return "Error: subagent task must not be empty."
+        return truncate_output(subagent_runner(task))
+
+    return ToolSpec(
+        name="run_subagent",
+        description=(
+            "Run a focused subtask in an isolated fresh conversation without parent history "
+            "and return only its final summary answer."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "Self-contained instructions for the subagent to execute.",
+                }
+            },
+            "required": ["task"],
+        },
+        handler=handle_run_subagent,
+        requires_approval=False,
+    )
+
+
 def build_default_registry(
     workspace: Path,
     permission_policy: PermissionPolicy | None = None,
     command_timeout: float = 30.0,
     skills: dict[str, Skill] | None = None,
+    subagent_runner: Callable[[str], str] | None = None,
 ) -> ToolRegistry:
     """Create a ToolRegistry populated with the core tools."""
     registry = ToolRegistry(permission_policy=permission_policy)
@@ -370,4 +403,6 @@ def build_default_registry(
     registry.register(make_write_file_tool(workspace))
     registry.register(make_run_command_tool(workspace, command_timeout=command_timeout))
     registry.register(make_use_skill_tool(skills or {}))
+    if subagent_runner is not None:
+        registry.register(make_run_subagent_tool(subagent_runner))
     return registry
