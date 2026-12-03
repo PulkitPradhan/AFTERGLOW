@@ -3,17 +3,16 @@
 import argparse
 from pathlib import Path
 import sys
-from typing import Any
+from typing import TextIO
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from harness.agent import AgentRuntime, MaxStepsExceededError  # noqa: E402
 from harness.config import load_config  # noqa: E402
-from harness.llm import LLMClient, LLMError  # noqa: E402
+from harness.llm import LLMClient, LLMError, TokenUsage  # noqa: E402
 from harness.tools import build_default_registry  # noqa: E402
-
-MAX_STEPS = 20
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -31,14 +30,77 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _sanitize_assistant_message(message: dict[str, Any]) -> dict[str, Any]:
-    clean: dict[str, Any] = {
-        "role": message.get("role", "assistant"),
-        "content": message.get("content"),
-    }
-    if message.get("tool_calls") is not None:
-        clean["tool_calls"] = message["tool_calls"]
-    return clean
+def _print_usage(usage: TokenUsage, err: TextIO = sys.stderr) -> None:
+    print(
+        f"[usage] prompt={usage.prompt_tokens} "
+        f"completion={usage.completion_tokens} "
+        f"total={usage.total_tokens}",
+        file=err,
+    )
+
+
+def _print_help(out: TextIO = sys.stdout) -> None:
+    print("Commands:", file=out)
+    print("  /help   Show available commands", file=out)
+    print("  /clear  Reset conversation history", file=out)
+    print("  /exit   Exit the harness", file=out)
+
+
+def _handle_slash_command(
+    line: str,
+    runtime: AgentRuntime,
+    out: TextIO = sys.stdout,
+    err: TextIO = sys.stderr,
+) -> tuple[str, int]:
+    """Handle slash commands. Returns (action, exit_code) where action is 'continue'|'exit'|'error'."""
+    cmd = line.strip().split(maxsplit=1)[0]
+    if cmd == "/exit":
+        return "exit", 0
+    if cmd == "/clear":
+        runtime.reset()
+        print("Conversation cleared.", file=out)
+        return "continue", 0
+    if cmd == "/help":
+        _print_help(out=out)
+        return "continue", 0
+    print(f"Unknown command: {cmd}", file=err)
+    return "error", 1
+
+
+def _run_one_shot(prompt_text: str, runtime: AgentRuntime) -> int:
+    stripped = prompt_text.strip()
+    if not stripped:
+        return 0
+    if stripped.startswith("/"):
+        _, code = _handle_slash_command(stripped, runtime)
+        return code
+    result = runtime.run_turn(prompt_text)
+    print(result.reply)
+    return 0
+
+
+def _run_interactive(runtime: AgentRuntime) -> int:
+    is_tty = sys.stdin.isatty()
+    while True:
+        if is_tty:
+            print("> ", end="", file=sys.stderr, flush=True)
+        line = sys.stdin.readline()
+        if line == "":
+            return 0
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("/"):
+            action, _ = _handle_slash_command(stripped, runtime)
+            if action == "exit":
+                return 0
+            continue
+        try:
+            result = runtime.run_turn(stripped)
+            print(result.reply, flush=True)
+        except MaxStepsExceededError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+    return 0
 
 
 def run_cli(argv: list[str] | None = None) -> int:
@@ -51,52 +113,21 @@ def run_cli(argv: list[str] | None = None) -> int:
         model=config.model,
     )
     registry = build_default_registry(config.workspace)
-    tool_schemas = registry.schemas()
+    runtime = AgentRuntime(
+        client=client,
+        registry=registry,
+        on_usage=lambda u: _print_usage(u),
+    )
 
-    prompt = args.prompt if args.prompt is not None else "Say hello in one short sentence."
-    messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
-
-    for _ in range(MAX_STEPS):
-        response = client.chat_completions(messages, tools=tool_schemas)
-        if response.usage is not None:
-            print(
-                f"[usage] prompt={response.usage.prompt_tokens} "
-                f"completion={response.usage.completion_tokens} "
-                f"total={response.usage.total_tokens}",
-                file=sys.stderr,
-            )
-
-        assistant_msg = _sanitize_assistant_message(response.message)
-        messages.append(assistant_msg)
-        tool_calls = assistant_msg.get("tool_calls") or []
-        if not tool_calls:
-            content = assistant_msg.get("content")
-            if content is not None:
-                print(content)
-            return 0
-
-        for tc in tool_calls:
-            call_id = str(tc.get("id") or "")
-            fn = tc.get("function") or {}
-            name = str(fn.get("name") or "")
-            raw_args = fn.get("arguments")
-            result = registry.dispatch(name, raw_args)
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": result,
-                }
-            )
-
-    print("Error: maximum step limit reached without a final answer.", file=sys.stderr)
-    return 1
+    if args.prompt is not None:
+        return _run_one_shot(args.prompt, runtime)
+    return _run_interactive(runtime)
 
 
 def main(argv: list[str] | None = None) -> int:
     try:
         return run_cli(argv)
-    except (ValueError, LLMError) as exc:
+    except (ValueError, LLMError, MaxStepsExceededError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     except SystemExit as exc:
