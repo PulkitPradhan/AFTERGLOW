@@ -26,3 +26,10 @@ jobs:
 
       - name: Run all official tests (Phases 0-5)
         run: python tests/run.py all 5 -v
+
+      - name: Verify the installed CLI
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/afterglow-wheel" .
+          python -m pip install --no-deps "$RUNNER_TEMP"/afterglow-wheel/afterglow-*.whl
+          cd "$RUNNER_TEMP"
+          afterglow --help

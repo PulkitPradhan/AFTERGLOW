@@ -1,9 +1,11 @@
 """Core bounded agent loop, shared execution budget, and conversation management."""
 
 from dataclasses import dataclass
+import time
 from typing import Any, Callable
 
 from harness.context import compact_messages
+from harness.events import EventBus
 from harness.llm import LLMClient, LLMError, TokenUsage
 from harness.skills import Skill, format_skills_for_system_prompt
 from harness.tools import ToolRegistry
@@ -23,17 +25,25 @@ class MaxStepsExceededError(RuntimeError):
 
 @dataclass
 class ExecutionBudget:
-    """Shared bounded request budget across parent agent and sequential subagents."""
+    """Per-turn request budget shared by parent and sequential subagents."""
 
     max_requests: int = 40
     used_requests: int = 0
 
+    def reset(self) -> None:
+        self.used_requests = 0
+
+    def try_consume(self, reserve: int = 0) -> bool:
+        if self.used_requests + reserve >= self.max_requests:
+            return False
+        self.used_requests += 1
+        return True
+
     def consume(self) -> None:
-        if self.used_requests >= self.max_requests:
+        if not self.try_consume():
             raise MaxStepsExceededError(
                 f"Shared execution budget exhausted ({self.max_requests} requests)."
             )
-        self.used_requests += 1
 
 
 def build_system_prompt(
@@ -55,13 +65,34 @@ def build_system_prompt(
 
 
 def sanitize_assistant_message(message: dict[str, Any]) -> dict[str, Any]:
-    """Keep only standard role, content, and tool_calls fields from the assistant payload."""
+    """Validate a complete assistant turn before it enters history or dispatches tools."""
+    if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
+        raise LLMError("Malformed assistant message in LLM response.")
     clean: dict[str, Any] = {
-        "role": message.get("role", "assistant"),
+        "role": "assistant",
         "content": message.get("content"),
     }
-    if "tool_calls" in message and message["tool_calls"] is not None:
-        clean["tool_calls"] = message["tool_calls"]
+    tool_calls = message.get("tool_calls")
+    if tool_calls is None:
+        return clean
+    if not isinstance(tool_calls, list):
+        raise LLMError("Malformed 'tool_calls' field in LLM response: expected list.")
+    call_ids: set[str] = set()
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            raise LLMError("Malformed entry in 'tool_calls': expected object.")
+        call_id = call.get("id")
+        if not isinstance(call_id, str) or not call_id or call_id in call_ids:
+            raise LLMError("Malformed tool call: expected a unique non-empty id.")
+        function = call.get("function")
+        if not isinstance(function, dict):
+            raise LLMError("Malformed tool call: missing 'function' object.")
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            raise LLMError("Malformed tool call: expected a function name.")
+        call_ids.add(call_id)
+    if tool_calls:
+        clean["tool_calls"] = tool_calls
     return clean
 
 
@@ -86,6 +117,7 @@ class AgentRuntime:
         allowed_tools: set[str] | None = None,
         context_limit: int = 100_000,
         budget: ExecutionBudget | None = None,
+        events: EventBus | None = None,
         on_usage: Callable[[TokenUsage], None] | None = None,
     ) -> None:
         if not system_prompt.strip():
@@ -97,6 +129,7 @@ class AgentRuntime:
         self.allowed_tools = allowed_tools
         self.context_limit = context_limit
         self.budget = budget
+        self.events = events or EventBus()
         self.on_usage = on_usage
         self.messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt}
@@ -118,14 +151,25 @@ class AgentRuntime:
 
     def compact_now(self, force: bool = False) -> bool:
         """Compact conversation history if over context_limit (or forced)."""
+        before_count = len(self.messages)
+        budget = self.budget
         compacted, did_compact = compact_messages(
             self.messages,
             client=self.client,
             context_limit=self.context_limit,
             force=force,
+            allow_summary_request=(
+                (lambda: budget.try_consume(reserve=0 if force else 1))
+                if budget is not None else None
+            ),
         )
         if did_compact:
             self.messages = compacted
+            self.events.emit(
+                "context.compacted",
+                before_messages=before_count,
+                after_messages=len(compacted),
+            )
         return did_compact
 
     def run_turn(self, user_text: str) -> TurnResult:
@@ -138,21 +182,37 @@ class AgentRuntime:
         for step in range(1, self.max_steps + 1):
             if self.budget is not None:
                 self.budget.consume()
-            response = self.client.chat_completions(self.messages, tools=tool_schemas)
+            self.events.emit(
+                "llm.request",
+                step=step,
+                message_count=len(self.messages),
+                tool_count=len(tool_schemas),
+            )
+            req_started = time.monotonic()
+            try:
+                response = self.client.chat_completions(self.messages, tools=tool_schemas)
+                assistant_msg = sanitize_assistant_message(response.message)
+            except LLMError as exc:
+                self.events.emit(
+                    "llm.error",
+                    duration_ms=(time.monotonic() - req_started) * 1000.0,
+                    status=exc.status,
+                )
+                raise
+            req_ms = (time.monotonic() - req_started) * 1000.0
+            tool_calls = assistant_msg.get("tool_calls")
+            self.events.emit(
+                "llm.response",
+                duration_ms=req_ms,
+                step=step,
+                has_tool_calls=bool(tool_calls),
+                total_tokens=response.usage.total_tokens if response.usage else None,
+            )
             if response.usage is not None:
                 last_usage = response.usage
                 if self.on_usage is not None:
                     self.on_usage(response.usage)
 
-            raw_msg = response.message
-            if not isinstance(raw_msg, dict):
-                raise LLMError("Malformed assistant message in LLM response.")
-
-            tool_calls = raw_msg.get("tool_calls")
-            if tool_calls is not None and not isinstance(tool_calls, list):
-                raise LLMError("Malformed 'tool_calls' field in LLM response: expected list.")
-
-            assistant_msg = sanitize_assistant_message(raw_msg)
             self.messages.append(assistant_msg)
 
             if not tool_calls:
@@ -161,20 +221,14 @@ class AgentRuntime:
                 return TurnResult(reply=reply, steps=step, usage=last_usage)
 
             for tc in tool_calls:
-                if not isinstance(tc, dict):
-                    raise LLMError("Malformed entry in 'tool_calls': expected object.")
-                call_id = str(tc.get("id") or "")
-                fn = tc.get("function")
-                if not isinstance(fn, dict):
-                    result = "Error: malformed tool call missing 'function' object."
-                else:
-                    name = str(fn.get("name") or "")
-                    raw_args = fn.get("arguments")
-                    result = self.registry.dispatch(
-                        name,
-                        raw_args,
-                        allowed_tools=self.allowed_tools,
-                    )
+                call_id = tc["id"]
+                fn = tc["function"]
+                result = self.registry.dispatch(
+                    fn["name"],
+                    fn.get("arguments"),
+                    allowed_tools=self.allowed_tools,
+                    call_id=call_id,
+                )
                 self.messages.append(
                     {
                         "role": "tool",

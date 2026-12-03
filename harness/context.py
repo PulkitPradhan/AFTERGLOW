@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from harness.llm import LLMClient, LLMError
 from harness.tools import resolve_workspace_path
@@ -27,31 +27,19 @@ def load_project_instructions(workspace: Path) -> str:
 
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     """Lightweight token estimate using serialized JSON character count divided by 4."""
-    serialized = json.dumps(messages, ensure_ascii=False)
+    serialized = json.dumps(messages)
     return len(serialized) // 4
 
 
-def _find_compaction_split(messages: list[dict[str, Any]]) -> int | None:
-    """
-    Find a safe split index >= 2 that preserves message[0] (system),
-    keeps the newest user turn intact, and never splits assistant tool_calls
-    from their corresponding tool results.
-    """
-    if len(messages) <= 2:
-        return None
-
-    # Prefer splitting right at the newest user message.
-    for idx in range(len(messages) - 1, 1, -1):
-        if messages[idx].get("role") == "user":
-            return idx
-
-    # Single-turn long tool loop: split at an assistant message (never a tool message),
-    # keeping at least the most recent assistant+tool group intact.
-    for idx in range(len(messages) - 2, 1, -1):
-        if messages[idx].get("role") == "assistant":
-            return idx
-
-    return None
+def _find_compaction_split(
+    messages: list[dict[str, Any]], newest_user: int, context_limit: int,
+) -> int:
+    """Prefer retaining the active turn, and split it only between tool batches."""
+    if estimate_tokens([messages[0], *messages[newest_user:]]) > context_limit:
+        for idx in range(len(messages) - 1, newest_user + 1, -1):
+            if messages[idx].get("tool_calls"):
+                return idx
+    return newest_user
 
 
 def _fallback_summary(older: list[dict[str, Any]]) -> str:
@@ -73,6 +61,7 @@ def compact_messages(
     client: LLMClient,
     context_limit: int,
     force: bool = False,
+    allow_summary_request: Callable[[], bool] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """
     Compact older conversation turns when estimated tokens exceed context_limit.
@@ -81,15 +70,21 @@ def compact_messages(
     if not force and estimate_tokens(messages) <= context_limit:
         return messages, False
 
-    split_idx = _find_compaction_split(messages)
-    if split_idx is None or split_idx <= 1:
+    newest_user = next(
+        (idx for idx in range(len(messages) - 1, 0, -1) if messages[idx].get("role") == "user"),
+        None,
+    )
+    if newest_user is None:
+        return messages, False
+    split_idx = _find_compaction_split(messages, newest_user, context_limit)
+    older = messages[1:newest_user] + messages[newest_user + 1:split_idx]
+    if not older:
         return messages, False
 
     system_msg = messages[0]
-    older = messages[1:split_idx]
     recent = messages[split_idx:]
-    if not older:
-        return messages, False
+    if split_idx > newest_user:
+        recent = [messages[newest_user], *recent]
 
     serialized_older = json.dumps(older, ensure_ascii=False)
     if len(serialized_older) > MAX_COMPACTION_INPUT_CHARS:
@@ -103,19 +98,20 @@ def compact_messages(
 
     summary_text = ""
     try:
-        resp = client.chat_completions(
-            [
-                {
-                    "role": "system",
-                    "content": "You produce concise factual summaries of coding conversations.",
-                },
-                {"role": "user", "content": summary_prompt},
-            ],
-            tools=None,
-        )
-        raw_content = resp.message.get("content")
-        if isinstance(raw_content, str) and raw_content.strip():
-            summary_text = raw_content.strip()
+        if allow_summary_request is None or allow_summary_request():
+            resp = client.chat_completions(
+                [
+                    {
+                        "role": "system",
+                        "content": "You produce concise factual summaries of coding conversations.",
+                    },
+                    {"role": "user", "content": summary_prompt},
+                ],
+                tools=None,
+            )
+            raw_content = resp.message.get("content")
+            if isinstance(raw_content, str) and raw_content.strip():
+                summary_text = raw_content.strip()
     except LLMError:
         summary_text = ""
 

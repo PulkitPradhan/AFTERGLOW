@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import sys
+import time
 from typing import TextIO
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -17,6 +18,7 @@ from harness.agent import (  # noqa: E402
 )
 from harness.config import load_config  # noqa: E402
 from harness.context import estimate_tokens, load_project_instructions  # noqa: E402
+from harness.events import EventBus  # noqa: E402
 from harness.llm import LLMClient, LLMError, TokenUsage  # noqa: E402
 from harness.permissions import PermissionPolicy  # noqa: E402
 from harness.skills import Skill, discover_skills, render_skill  # noqa: E402
@@ -72,6 +74,7 @@ def _make_subagent_runner(
     system_prompt: str,
     context_limit: int,
     budget: ExecutionBudget,
+    events: EventBus,
 ):
     active_depth = {"value": 0}
 
@@ -88,6 +91,8 @@ def _make_subagent_runner(
             "You are running as an isolated subagent. Complete the assigned task "
             "and reply concisely with only the final result."
         )
+        events.emit("subagent.started", task_chars=len(task))
+        started = time.monotonic()
         active_depth["value"] += 1
         try:
             child = AgentRuntime(
@@ -98,12 +103,29 @@ def _make_subagent_runner(
                 allowed_tools=allowed,
                 context_limit=context_limit,
                 budget=budget,
+                events=events,
                 on_usage=lambda u: _print_usage(u),
             )
-            return child.run_turn(task).reply
+            reply = child.run_turn(task).reply
+            events.emit(
+                "subagent.completed",
+                duration_ms=(time.monotonic() - started) * 1000.0,
+                reply_chars=len(reply),
+            )
+            return reply
         except MaxStepsExceededError as exc:
+            events.emit(
+                "subagent.completed",
+                duration_ms=(time.monotonic() - started) * 1000.0,
+                error="budget_exceeded",
+            )
             return f"Error: subagent budget exceeded: {exc}"
         except LLMError as exc:
+            events.emit(
+                "subagent.completed",
+                duration_ms=(time.monotonic() - started) * 1000.0,
+                error="llm_error",
+            )
             return f"Error: subagent LLM failure: {exc}"
         finally:
             active_depth["value"] -= 1
@@ -178,6 +200,8 @@ def _run_interactive(runtime: AgentRuntime, skills: dict[str, Skill]) -> int:
         stripped = line.strip()
         if not stripped:
             continue
+        if runtime.budget is not None:
+            runtime.budget.reset()
         user_message = stripped
         if stripped.startswith("/"):
             action, rendered, _ = _handle_slash_command(stripped, runtime, skills)
@@ -211,6 +235,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         api_key=config.api_key,
         model=config.model,
     )
+    events = EventBus()
     policy = PermissionPolicy(auto_approve=config.auto_approve)
     budget = ExecutionBudget(max_requests=40)
     registry_holder: dict[str, ToolRegistry] = {}
@@ -220,6 +245,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         system_prompt=system_prompt,
         context_limit=config.context_limit,
         budget=budget,
+        events=events,
     )
     registry = build_default_registry(
         config.workspace,
@@ -227,6 +253,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         command_timeout=config.command_timeout,
         skills=skills,
         subagent_runner=subagent_runner,
+        events=events,
     )
     registry_holder["registry"] = registry
 
@@ -236,12 +263,34 @@ def run_cli(argv: list[str] | None = None) -> int:
         system_prompt=system_prompt,
         context_limit=config.context_limit,
         budget=budget,
+        events=events,
         on_usage=lambda u: _print_usage(u),
     )
 
-    if args.prompt is not None:
-        return _run_one_shot(args.prompt, runtime, skills)
-    return _run_interactive(runtime, skills)
+    session_started = time.monotonic()
+    events.emit(
+        "session.started",
+        mode="one-shot" if args.prompt is not None else "interactive",
+        skill_count=len(skills),
+    )
+    try:
+        if args.prompt is not None:
+            code = _run_one_shot(args.prompt, runtime, skills)
+        else:
+            code = _run_interactive(runtime, skills)
+        events.emit(
+            "session.completed",
+            duration_ms=(time.monotonic() - session_started) * 1000.0,
+            exit_code=code,
+        )
+        return code
+    except Exception as exc:
+        events.emit(
+            "session.failed",
+            duration_ms=(time.monotonic() - session_started) * 1000.0,
+            error_type=type(exc).__name__,
+        )
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:

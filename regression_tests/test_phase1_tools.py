@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 from harness.tools import MAX_TOOL_OUTPUT_CHARS, build_default_registry
 
@@ -40,6 +41,18 @@ class ToolRegistryTests(unittest.TestCase):
             self.assertIn("Error", registry.dispatch("read_file", "{}"))
             self.assertIn("Error", registry.dispatch("read_file", '{"path": 123}'))
             self.assertIn("Error", registry.dispatch("nonexistent", "{}"))
+
+    def test_read_file_reads_only_a_bounded_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            (workspace / "large.txt").touch()
+            stream = MagicMock()
+            stream.__enter__.return_value = stream
+            stream.read.return_value = "a" * (MAX_TOOL_OUTPUT_CHARS + 1)
+            with patch.object(Path, "open", return_value=stream):
+                result = build_default_registry(workspace).dispatch("read_file", {"path": "large.txt"})
+            stream.read.assert_called_once_with(MAX_TOOL_OUTPUT_CHARS + 1)
+            self.assertIn("truncated", result)
 
     def test_read_file_truncates_large_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

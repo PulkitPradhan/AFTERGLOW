@@ -28,11 +28,14 @@ class TokenUsage:
     def from_dict(cls, data: dict[str, Any] | None) -> "TokenUsage | None":
         if not isinstance(data, dict):
             return None
-        return cls(
-            prompt_tokens=int(data.get("prompt_tokens") or 0),
-            completion_tokens=int(data.get("completion_tokens") or 0),
-            total_tokens=int(data.get("total_tokens") or 0),
-        )
+        try:
+            return cls(
+                prompt_tokens=int(data.get("prompt_tokens") or 0),
+                completion_tokens=int(data.get("completion_tokens") or 0),
+                total_tokens=int(data.get("total_tokens") or 0),
+            )
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 @dataclass(frozen=True)
@@ -63,7 +66,8 @@ def _extract_error_detail(raw_body: str) -> str:
 class LLMClient:
     """Direct HTTP client for OpenAI-compatible /chat/completions endpoints."""
 
-    RETRY_DELAYS = (0.5, 1.0, 2.0)  # Total bounded wait <= 3.5s (<= 5s contract limit)
+    RETRY_DELAYS = (0.5, 1.0, 2.0)
+    RATE_LIMIT_RETRY_WINDOW = 5.0
 
     def __init__(
         self,
@@ -98,10 +102,14 @@ class LLMClient:
             "User-Agent": "afterglow/0.1",
         }
 
-        total_waited = 0.0
-        max_wait = 5.0
+        retry_deadline: float | None = None
 
         for attempt in range(len(self.RETRY_DELAYS) + 1):
+            timeout = self.request_timeout
+            if retry_deadline is not None:
+                timeout = min(timeout, retry_deadline - time.monotonic())
+                if timeout <= 0:
+                    break
             request = urllib.request.Request(
                 url,
                 data=body_bytes,
@@ -109,35 +117,43 @@ class LLMClient:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(request, timeout=self.request_timeout) as resp:
+                with urllib.request.urlopen(request, timeout=timeout) as resp:
                     raw_text = resp.read().decode("utf-8", errors="replace")
                 return self._parse_response(raw_text)
             except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    if retry_deadline is None:
+                        retry_deadline = time.monotonic() + self.RATE_LIMIT_RETRY_WINDOW
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    exc.close()
+                    if attempt == len(self.RETRY_DELAYS):
+                        break
+                    delay = self.RETRY_DELAYS[attempt]
+                    if retry_after:
+                        try:
+                            delay = max(delay, float(retry_after))
+                        except ValueError:
+                            pass
+                    if delay >= retry_deadline - time.monotonic():
+                        break
+                    time.sleep(delay)
+                    continue
+
                 err_body = ""
                 try:
-                    err_body = exc.read().decode("utf-8", errors="replace")
+                    with exc:
+                        err_body = exc.read().decode("utf-8", errors="replace")
                 except Exception:
                     err_body = ""
                 detail = _extract_error_detail(err_body) or str(exc.reason or "")
-
-                if exc.code == 429 and attempt < len(self.RETRY_DELAYS):
-                    delay = self.RETRY_DELAYS[attempt]
-                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                    if retry_after:
-                        try:
-                            delay = max(0.1, min(float(retry_after), max_wait - total_waited))
-                        except ValueError:
-                            pass
-                    if total_waited + delay <= max_wait:
-                        time.sleep(delay)
-                        total_waited += delay
-                        continue
 
                 raise LLMError(
                     f"HTTP {exc.code} from LLM API: {detail}".strip(),
                     status=exc.code,
                 ) from None
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if retry_deadline is not None and time.monotonic() >= retry_deadline:
+                    break
                 raise LLMError(f"Failed to reach LLM API at {url}: {exc}") from None
 
         raise LLMError("HTTP 429 rate limit retries exhausted.", status=429)

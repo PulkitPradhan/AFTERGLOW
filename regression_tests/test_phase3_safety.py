@@ -52,6 +52,17 @@ class ExecutionSafetyTests(unittest.TestCase):
                 self.assertIn("MISSING MISSING", out)
                 self.assertNotIn("super-secret-xyz", out)
 
+    def test_command_timeout_rejects_non_finite_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for timeout in ("inf", "nan"):
+                with self.subTest(timeout=timeout), patch.dict(os.environ, {
+                    "LLM_BASE_URL": "http://localhost:1/v1",
+                    "LLM_MODEL": "mock",
+                    "LLM_COMMAND_TIMEOUT": timeout,
+                }, clear=True):
+                    with self.assertRaises(ValueError):
+                        load_config(workspace=Path(tmp))
+
     def test_invalid_command_timeout_raises_value_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(

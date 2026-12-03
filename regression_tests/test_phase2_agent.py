@@ -3,6 +3,7 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from harness.agent import AgentRuntime, MaxStepsExceededError
 from harness.llm import LLMError, LLMResponse, TokenUsage
@@ -49,6 +50,27 @@ class AgentRuntimeTests(unittest.TestCase):
             runtime = AgentRuntime(client=client, registry=build_default_registry(Path(tmp)))
             with self.assertRaises(LLMError):
                 runtime.run_turn("hi")
+
+    def test_malformed_batch_is_rejected_before_dispatch_or_history_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = _FakeClient([LLMResponse(message={
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {
+                        "name": "read_file", "arguments": '{"path": "example.txt"}',
+                    }},
+                    {"type": "function", "function": {
+                        "name": "read_file", "arguments": "{}",
+                    }},
+                ],
+            })])
+            registry = build_default_registry(Path(tmp))
+            runtime = AgentRuntime(client=client, registry=registry)
+            with patch.object(registry, "dispatch", wraps=registry.dispatch) as dispatch:
+                with self.assertRaises(LLMError):
+                    runtime.run_turn("Read the file")
+                dispatch.assert_not_called()
+            self.assertEqual([msg["role"] for msg in runtime.messages], ["system", "user"])
 
     def test_reset_restores_only_system_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

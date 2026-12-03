@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Fetch and verify the pinned official evaluation suite without redistributing it."""
 
-import hashlib
-import os
 import shutil
 import subprocess
 import sys
@@ -14,10 +12,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE_DIR = REPO_ROOT / ".eval-upstream"
 TESTS_DIR = REPO_ROOT / "tests"
 TEST_FILES = ("run.py", "cases.py", "framework.py", "mock_server.py")
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def ensure_upstream_checkout() -> Path:
@@ -51,16 +45,14 @@ def ensure_upstream_checkout() -> Path:
 
 
 def sync_tests(upstream_dir: Path) -> None:
-    """Copy official test files into ./tests (gitignored) and verify integrity."""
+    """Materialize official test files from the pinned Git tree."""
     TESTS_DIR.mkdir(parents=True, exist_ok=True)
     for name in TEST_FILES:
-        src = upstream_dir / "tests" / name
-        dst = TESTS_DIR / name
-        if not src.exists():
-            raise FileNotFoundError(f"Missing expected upstream test file: {src}")
-        shutil.copy2(src, dst)
-        if _sha256(src) != _sha256(dst):
-            raise RuntimeError(f"Integrity check failed for {dst}")
+        contents = subprocess.check_output(
+            ["git", "--no-replace-objects", "-C", str(upstream_dir), "cat-file",
+             "blob", f"{PINNED_SHA}:tests/{name}"],
+        )
+        (TESTS_DIR / name).write_bytes(contents)
 
 
 def main() -> int:

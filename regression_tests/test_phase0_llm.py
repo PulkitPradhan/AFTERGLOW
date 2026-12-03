@@ -1,9 +1,11 @@
 """Regression tests for Phase 0 configuration and LLM client."""
 
+import io
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 from harness.config import load_config, load_dotenv
@@ -39,6 +41,33 @@ class ConfigAndLLMTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_config(workspace=Path(tmp))
 
+    def test_rate_limit_retry_uses_remaining_wall_clock_budget(self) -> None:
+        elapsed = 0.0
+        timeouts = []
+
+        def reject(request, timeout):
+            nonlocal elapsed
+            timeouts.append(timeout)
+            if len(timeouts) == 2:
+                elapsed += 4.4
+            raise HTTPError(request.full_url, 429, "Too Many Requests", {}, io.BytesIO())
+
+        def sleep(delay):
+            nonlocal elapsed
+            elapsed += delay
+
+        client = LLMClient("https://unused.example/v1", "", "model")
+        with (
+            patch("harness.llm.urllib.request.urlopen", side_effect=reject),
+            patch("harness.llm.time.monotonic", side_effect=lambda: elapsed),
+            patch("harness.llm.time.sleep", side_effect=sleep),
+        ):
+            with self.assertRaises(LLMError) as error:
+                client.chat_completions([])
+        self.assertEqual(error.exception.status, 429)
+        self.assertEqual(timeouts, [120.0, 4.5])
+        self.assertLess(elapsed, 5)
+
     def test_parse_response_rejects_malformed_payloads(self) -> None:
         with self.assertRaises(LLMError):
             LLMClient._parse_response("not json")
@@ -46,6 +75,14 @@ class ConfigAndLLMTests(unittest.TestCase):
             LLMClient._parse_response("{}")
         with self.assertRaises(LLMError):
             LLMClient._parse_response('{"choices": [{}]}')
+
+    def test_invalid_optional_usage_does_not_discard_assistant_reply(self) -> None:
+        resp = LLMClient._parse_response(
+            '{"choices": [{"message": {"role": "assistant", "content": "hi"}}], '
+            '"usage": {"total_tokens": "unknown"}}'
+        )
+        self.assertEqual(resp.message["content"], "hi")
+        self.assertIsNone(resp.usage)
 
     def test_parse_response_extracts_message_and_usage(self) -> None:
         resp = LLMClient._parse_response(
