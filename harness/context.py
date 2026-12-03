@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from harness.llm import LLMClient, LLMError
 from harness.tools import resolve_workspace_path
@@ -73,6 +73,7 @@ def compact_messages(
     client: LLMClient,
     context_limit: int,
     force: bool = False,
+    allow_summary_request: Callable[[], bool] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """
     Compact older conversation turns when estimated tokens exceed context_limit.
@@ -103,19 +104,20 @@ def compact_messages(
 
     summary_text = ""
     try:
-        resp = client.chat_completions(
-            [
-                {
-                    "role": "system",
-                    "content": "You produce concise factual summaries of coding conversations.",
-                },
-                {"role": "user", "content": summary_prompt},
-            ],
-            tools=None,
-        )
-        raw_content = resp.message.get("content")
-        if isinstance(raw_content, str) and raw_content.strip():
-            summary_text = raw_content.strip()
+        if allow_summary_request is None or allow_summary_request():
+            resp = client.chat_completions(
+                [
+                    {
+                        "role": "system",
+                        "content": "You produce concise factual summaries of coding conversations.",
+                    },
+                    {"role": "user", "content": summary_prompt},
+                ],
+                tools=None,
+            )
+            raw_content = resp.message.get("content")
+            if isinstance(raw_content, str) and raw_content.strip():
+                summary_text = raw_content.strip()
     except LLMError:
         summary_text = ""
 

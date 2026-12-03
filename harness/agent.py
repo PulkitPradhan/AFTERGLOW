@@ -25,17 +25,25 @@ class MaxStepsExceededError(RuntimeError):
 
 @dataclass
 class ExecutionBudget:
-    """Shared bounded request budget across parent agent and sequential subagents."""
+    """Per-turn request budget shared by parent and sequential subagents."""
 
     max_requests: int = 40
     used_requests: int = 0
 
+    def reset(self) -> None:
+        self.used_requests = 0
+
+    def try_consume(self, reserve: int = 0) -> bool:
+        if self.used_requests + reserve >= self.max_requests:
+            return False
+        self.used_requests += 1
+        return True
+
     def consume(self) -> None:
-        if self.used_requests >= self.max_requests:
+        if not self.try_consume():
             raise MaxStepsExceededError(
                 f"Shared execution budget exhausted ({self.max_requests} requests)."
             )
-        self.used_requests += 1
 
 
 def build_system_prompt(
@@ -123,11 +131,16 @@ class AgentRuntime:
     def compact_now(self, force: bool = False) -> bool:
         """Compact conversation history if over context_limit (or forced)."""
         before_count = len(self.messages)
+        budget = self.budget
         compacted, did_compact = compact_messages(
             self.messages,
             client=self.client,
             context_limit=self.context_limit,
             force=force,
+            allow_summary_request=(
+                (lambda: budget.try_consume(reserve=0 if force else 1))
+                if budget is not None else None
+            ),
         )
         if did_compact:
             self.messages = compacted

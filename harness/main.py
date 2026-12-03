@@ -200,6 +200,8 @@ def _run_interactive(runtime: AgentRuntime, skills: dict[str, Skill]) -> int:
         stripped = line.strip()
         if not stripped:
             continue
+        if runtime.budget is not None:
+            runtime.budget.reset()
         user_message = stripped
         if stripped.startswith("/"):
             action, rendered, _ = _handle_slash_command(stripped, runtime, skills)
