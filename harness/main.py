@@ -9,10 +9,11 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from harness.agent import AgentRuntime, MaxStepsExceededError  # noqa: E402
+from harness.agent import AgentRuntime, MaxStepsExceededError, build_system_prompt  # noqa: E402
 from harness.config import load_config  # noqa: E402
 from harness.llm import LLMClient, LLMError, TokenUsage  # noqa: E402
 from harness.permissions import PermissionPolicy  # noqa: E402
+from harness.skills import Skill, discover_skills, render_skill  # noqa: E402
 from harness.tools import build_default_registry  # noqa: E402
 
 
@@ -45,47 +46,64 @@ def _print_usage(usage: TokenUsage, err: TextIO = sys.stderr) -> None:
     )
 
 
-def _print_help(out: TextIO = sys.stdout) -> None:
+def _print_help(skills: dict[str, Skill], out: TextIO = sys.stdout) -> None:
     print("Commands:", file=out)
-    print("  /help   Show available commands", file=out)
+    print("  /help   Show available commands and skills", file=out)
     print("  /clear  Reset conversation history", file=out)
     print("  /exit   Exit the harness", file=out)
+    if skills:
+        print("Skills:", file=out)
+        for name in sorted(skills):
+            desc = skills[name].description or "No description."
+            print(f"  /{name}  - {desc}", file=out)
 
 
 def _handle_slash_command(
     line: str,
     runtime: AgentRuntime,
+    skills: dict[str, Skill],
     out: TextIO = sys.stdout,
     err: TextIO = sys.stderr,
-) -> tuple[str, int]:
-    """Handle slash commands. Returns (action, exit_code) where action is 'continue'|'exit'|'error'."""
-    cmd = line.strip().split(maxsplit=1)[0]
-    if cmd == "/exit":
-        return "exit", 0
-    if cmd == "/clear":
+) -> tuple[str, str | None, int]:
+    """
+    Handle slash commands.
+    Returns (action, prompt_override, exit_code) where action is 'continue'|'exit'|'run'|'error'.
+    """
+    stripped = line.strip()
+    body = stripped[1:]
+    cmd_name, _, rest = body.partition(" ")
+    if cmd_name == "exit":
+        return "exit", None, 0
+    if cmd_name == "clear":
         runtime.reset()
         print("Conversation cleared.", file=out)
-        return "continue", 0
-    if cmd == "/help":
-        _print_help(out=out)
-        return "continue", 0
-    print(f"Unknown command: {cmd}", file=err)
-    return "error", 1
+        return "continue", None, 0
+    if cmd_name == "help":
+        _print_help(skills, out=out)
+        return "continue", None, 0
+    if cmd_name in skills:
+        return "run", render_skill(skills[cmd_name], rest.strip()), 0
+    print(f"Unknown command: /{cmd_name}", file=err)
+    return "error", None, 1
 
 
-def _run_one_shot(prompt_text: str, runtime: AgentRuntime) -> int:
+def _run_one_shot(prompt_text: str, runtime: AgentRuntime, skills: dict[str, Skill]) -> int:
     stripped = prompt_text.strip()
     if not stripped:
         return 0
+    user_message = prompt_text
     if stripped.startswith("/"):
-        _, code = _handle_slash_command(stripped, runtime)
-        return code
-    result = runtime.run_turn(prompt_text)
+        action, rendered, code = _handle_slash_command(stripped, runtime, skills)
+        if action != "run":
+            return code
+        assert rendered is not None
+        user_message = rendered
+    result = runtime.run_turn(user_message)
     print(result.reply)
     return 0
 
 
-def _run_interactive(runtime: AgentRuntime) -> int:
+def _run_interactive(runtime: AgentRuntime, skills: dict[str, Skill]) -> int:
     is_tty = sys.stdin.isatty()
     while True:
         if is_tty:
@@ -96,13 +114,17 @@ def _run_interactive(runtime: AgentRuntime) -> int:
         stripped = line.strip()
         if not stripped:
             continue
+        user_message = stripped
         if stripped.startswith("/"):
-            action, _ = _handle_slash_command(stripped, runtime)
+            action, rendered, _ = _handle_slash_command(stripped, runtime, skills)
             if action == "exit":
                 return 0
-            continue
+            if action != "run":
+                continue
+            assert rendered is not None
+            user_message = rendered
         try:
-            result = runtime.run_turn(stripped)
+            result = runtime.run_turn(user_message)
             print(result.reply, flush=True)
         except MaxStepsExceededError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -113,6 +135,7 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     config = load_config(auto_approve=args.yes)
+    skills = discover_skills(config.workspace)
     client = LLMClient(
         base_url=config.base_url,
         api_key=config.api_key,
@@ -123,16 +146,18 @@ def run_cli(argv: list[str] | None = None) -> int:
         config.workspace,
         permission_policy=policy,
         command_timeout=config.command_timeout,
+        skills=skills,
     )
     runtime = AgentRuntime(
         client=client,
         registry=registry,
+        system_prompt=build_system_prompt(skills=skills),
         on_usage=lambda u: _print_usage(u),
     )
 
     if args.prompt is not None:
-        return _run_one_shot(args.prompt, runtime)
-    return _run_interactive(runtime)
+        return _run_one_shot(args.prompt, runtime, skills)
+    return _run_interactive(runtime, skills)
 
 
 def main(argv: list[str] | None = None) -> int:

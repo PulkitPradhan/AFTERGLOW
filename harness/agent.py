@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from harness.llm import LLMClient, LLMError, TokenUsage
+from harness.skills import Skill, format_skills_for_system_prompt
 from harness.tools import ToolRegistry
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -11,6 +12,18 @@ DEFAULT_SYSTEM_PROMPT = (
     "Use the provided tools to inspect the workspace before answering questions about files or code. "
     "Report tool failures honestly and provide clear final answers."
 )
+
+
+def build_system_prompt(
+    base_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    skills: dict[str, Skill] | None = None,
+) -> str:
+    """Compose the system prompt with optional skill metadata summaries."""
+    sections = [base_prompt.strip()]
+    skills_section = format_skills_for_system_prompt(skills or {})
+    if skills_section:
+        sections.append(skills_section)
+    return "\n\n".join(sections)
 
 
 class MaxStepsExceededError(RuntimeError):
