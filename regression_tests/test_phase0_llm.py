@@ -47,6 +47,14 @@ class ConfigAndLLMTests(unittest.TestCase):
         with self.assertRaises(LLMError):
             LLMClient._parse_response('{"choices": [{}]}')
 
+    def test_invalid_optional_usage_does_not_discard_assistant_reply(self) -> None:
+        resp = LLMClient._parse_response(
+            '{"choices": [{"message": {"role": "assistant", "content": "hi"}}], '
+            '"usage": {"total_tokens": "unknown"}}'
+        )
+        self.assertEqual(resp.message["content"], "hi")
+        self.assertIsNone(resp.usage)
+
     def test_parse_response_extracts_message_and_usage(self) -> None:
         resp = LLMClient._parse_response(
             '{"choices": [{"message": {"role": "assistant", "content": "hi"}}], '

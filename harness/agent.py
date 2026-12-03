@@ -65,13 +65,34 @@ def build_system_prompt(
 
 
 def sanitize_assistant_message(message: dict[str, Any]) -> dict[str, Any]:
-    """Keep only standard role, content, and tool_calls fields from the assistant payload."""
+    """Validate a complete assistant turn before it enters history or dispatches tools."""
+    if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
+        raise LLMError("Malformed assistant message in LLM response.")
     clean: dict[str, Any] = {
-        "role": message.get("role", "assistant"),
+        "role": "assistant",
         "content": message.get("content"),
     }
-    if "tool_calls" in message and message["tool_calls"] is not None:
-        clean["tool_calls"] = message["tool_calls"]
+    tool_calls = message.get("tool_calls")
+    if tool_calls is None:
+        return clean
+    if not isinstance(tool_calls, list):
+        raise LLMError("Malformed 'tool_calls' field in LLM response: expected list.")
+    call_ids: set[str] = set()
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            raise LLMError("Malformed entry in 'tool_calls': expected object.")
+        call_id = call.get("id")
+        if not isinstance(call_id, str) or not call_id or call_id in call_ids:
+            raise LLMError("Malformed tool call: expected a unique non-empty id.")
+        function = call.get("function")
+        if not isinstance(function, dict):
+            raise LLMError("Malformed tool call: missing 'function' object.")
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            raise LLMError("Malformed tool call: expected a function name.")
+        call_ids.add(call_id)
+    if tool_calls:
+        clean["tool_calls"] = tool_calls
     return clean
 
 
@@ -170,6 +191,7 @@ class AgentRuntime:
             req_started = time.monotonic()
             try:
                 response = self.client.chat_completions(self.messages, tools=tool_schemas)
+                assistant_msg = sanitize_assistant_message(response.message)
             except LLMError as exc:
                 self.events.emit(
                     "llm.error",
@@ -178,11 +200,12 @@ class AgentRuntime:
                 )
                 raise
             req_ms = (time.monotonic() - req_started) * 1000.0
+            tool_calls = assistant_msg.get("tool_calls")
             self.events.emit(
                 "llm.response",
                 duration_ms=req_ms,
                 step=step,
-                has_tool_calls=bool(response.message.get("tool_calls")),
+                has_tool_calls=bool(tool_calls),
                 total_tokens=response.usage.total_tokens if response.usage else None,
             )
             if response.usage is not None:
@@ -190,15 +213,6 @@ class AgentRuntime:
                 if self.on_usage is not None:
                     self.on_usage(response.usage)
 
-            raw_msg = response.message
-            if not isinstance(raw_msg, dict):
-                raise LLMError("Malformed assistant message in LLM response.")
-
-            tool_calls = raw_msg.get("tool_calls")
-            if tool_calls is not None and not isinstance(tool_calls, list):
-                raise LLMError("Malformed 'tool_calls' field in LLM response: expected list.")
-
-            assistant_msg = sanitize_assistant_message(raw_msg)
             self.messages.append(assistant_msg)
 
             if not tool_calls:
@@ -207,21 +221,14 @@ class AgentRuntime:
                 return TurnResult(reply=reply, steps=step, usage=last_usage)
 
             for tc in tool_calls:
-                if not isinstance(tc, dict):
-                    raise LLMError("Malformed entry in 'tool_calls': expected object.")
-                call_id = str(tc.get("id") or "")
-                fn = tc.get("function")
-                if not isinstance(fn, dict):
-                    result = "Error: malformed tool call missing 'function' object."
-                else:
-                    name = str(fn.get("name") or "")
-                    raw_args = fn.get("arguments")
-                    result = self.registry.dispatch(
-                        name,
-                        raw_args,
-                        allowed_tools=self.allowed_tools,
-                        call_id=call_id,
-                    )
+                call_id = tc["id"]
+                fn = tc["function"]
+                result = self.registry.dispatch(
+                    fn["name"],
+                    fn.get("arguments"),
+                    allowed_tools=self.allowed_tools,
+                    call_id=call_id,
+                )
                 self.messages.append(
                     {
                         "role": "tool",

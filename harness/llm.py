@@ -28,11 +28,14 @@ class TokenUsage:
     def from_dict(cls, data: dict[str, Any] | None) -> "TokenUsage | None":
         if not isinstance(data, dict):
             return None
-        return cls(
-            prompt_tokens=int(data.get("prompt_tokens") or 0),
-            completion_tokens=int(data.get("completion_tokens") or 0),
-            total_tokens=int(data.get("total_tokens") or 0),
-        )
+        try:
+            return cls(
+                prompt_tokens=int(data.get("prompt_tokens") or 0),
+                completion_tokens=int(data.get("completion_tokens") or 0),
+                total_tokens=int(data.get("total_tokens") or 0),
+            )
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 @dataclass(frozen=True)
