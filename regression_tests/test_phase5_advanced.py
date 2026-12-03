@@ -1,13 +1,14 @@
 """Regression tests for Phase 5 subagent isolation, AGENTS.md, and compaction."""
 
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
 
 from harness.agent import AgentRuntime, ExecutionBudget, build_system_prompt
-from harness.context import compact_messages, load_project_instructions
+from harness.context import compact_messages, estimate_tokens, load_project_instructions
 from harness.llm import LLMError, LLMResponse
 from harness.permissions import PermissionPolicy, make_stdin_approval_callback
 from harness.tools import build_default_registry
@@ -27,6 +28,10 @@ class _FakeClient:
 
 
 class AdvancedRuntimeTests(unittest.TestCase):
+    def test_context_estimate_matches_serialized_unicode_messages(self) -> None:
+        messages = [{"role": "user", "content": "é" * 100}]
+        self.assertEqual(estimate_tokens(messages), len(json.dumps(messages)) // 4)
+
     def test_compaction_preserves_tool_call_pairings_and_handles_llm_failure(self) -> None:
         messages = [
             {"role": "system", "content": "sys"},

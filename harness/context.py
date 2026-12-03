@@ -27,7 +27,7 @@ def load_project_instructions(workspace: Path) -> str:
 
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     """Lightweight token estimate using serialized JSON character count divided by 4."""
-    serialized = json.dumps(messages, ensure_ascii=False)
+    serialized = json.dumps(messages)
     return len(serialized) // 4
 
 

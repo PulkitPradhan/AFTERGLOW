@@ -1,6 +1,7 @@
 """Configuration and .env loading for AFTERGLOW."""
 
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 
@@ -55,8 +56,8 @@ def _parse_positive_float(raw: str, name: str, default: float) -> float:
         val = float(raw)
     except ValueError as exc:
         raise ValueError(f"{name} must be a positive number, got {raw!r}.") from exc
-    if val <= 0:
-        raise ValueError(f"{name} must be greater than 0, got {raw!r}.")
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"{name} must be finite and greater than 0, got {raw!r}.")
     return val
 
 
@@ -90,6 +91,8 @@ def load_config(workspace: Path | None = None, auto_approve: bool = False) -> Ru
             float(DEFAULT_CONTEXT_LIMIT),
         )
     )
+    if context_limit < 1:
+        raise ValueError("LLM_CONTEXT_LIMIT must be at least 1.")
 
     return RuntimeConfig(
         base_url=base_url,
