@@ -12,6 +12,7 @@ if _REPO_ROOT not in sys.path:
 from harness.agent import AgentRuntime, MaxStepsExceededError  # noqa: E402
 from harness.config import load_config  # noqa: E402
 from harness.llm import LLMClient, LLMError, TokenUsage  # noqa: E402
+from harness.permissions import PermissionPolicy  # noqa: E402
 from harness.tools import build_default_registry  # noqa: E402
 
 
@@ -26,6 +27,11 @@ def build_parser() -> argparse.ArgumentParser:
         dest="prompt",
         default=None,
         help="Run a single prompt in one-shot mode and exit.",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Automatically approve write_file and run_command operations.",
     )
     return parser
 
@@ -106,13 +112,18 @@ def _run_interactive(runtime: AgentRuntime) -> int:
 def run_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    config = load_config()
+    config = load_config(auto_approve=args.yes)
     client = LLMClient(
         base_url=config.base_url,
         api_key=config.api_key,
         model=config.model,
     )
-    registry = build_default_registry(config.workspace)
+    policy = PermissionPolicy(auto_approve=config.auto_approve)
+    registry = build_default_registry(
+        config.workspace,
+        permission_policy=policy,
+        command_timeout=config.command_timeout,
+    )
     runtime = AgentRuntime(
         client=client,
         registry=registry,

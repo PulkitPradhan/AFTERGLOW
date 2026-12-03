@@ -4,6 +4,8 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 
+DEFAULT_COMMAND_TIMEOUT = 30.0
+
 
 @dataclass(frozen=True)
 class RuntimeConfig:
@@ -14,6 +16,7 @@ class RuntimeConfig:
     model: str
     workspace: Path
     auto_approve: bool = False
+    command_timeout: float = DEFAULT_COMMAND_TIMEOUT
 
 
 def load_dotenv(path: Path) -> None:
@@ -43,6 +46,18 @@ def load_dotenv(path: Path) -> None:
         os.environ.setdefault(key, value)
 
 
+def _parse_positive_float(raw: str, name: str, default: float) -> float:
+    if not raw.strip():
+        return default
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive number, got {raw!r}.") from exc
+    if val <= 0:
+        raise ValueError(f"{name} must be greater than 0, got {raw!r}.")
+    return val
+
+
 def load_config(workspace: Path | None = None, auto_approve: bool = False) -> RuntimeConfig:
     """Load configuration from environment variables (with .env fallback)."""
     resolved_workspace = (workspace or Path.cwd()).resolve()
@@ -61,10 +76,17 @@ def load_config(workspace: Path | None = None, auto_approve: bool = False) -> Ru
             "(via environment variables or .env)."
         )
 
+    command_timeout = _parse_positive_float(
+        os.environ.get("LLM_COMMAND_TIMEOUT", ""),
+        "LLM_COMMAND_TIMEOUT",
+        DEFAULT_COMMAND_TIMEOUT,
+    )
+
     return RuntimeConfig(
         base_url=base_url,
         api_key=api_key,
         model=model,
         workspace=resolved_workspace,
         auto_approve=auto_approve,
+        command_timeout=command_timeout,
     )
