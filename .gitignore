@@ -1,0 +1,22 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Internal development memory and upstream evaluator cache
+.afterglow-dev/
+.eval-upstream/
+tests/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+dist/
+build/
+
+# OS / editor artifacts
+.DS_Store
+*.swp
