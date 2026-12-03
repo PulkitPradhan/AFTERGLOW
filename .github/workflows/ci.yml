@@ -24,7 +24,5 @@ jobs:
       - name: Run regression tests
         run: python -m unittest discover -s regression_tests -v
 
-      # Foundation phase only: phases 0-5 not yet implemented on this branch.
-      # Subsequent phase branches enforce cumulative gates (0, 0 1, ..., all 5).
-      - name: Smoke check official evaluator configuration
-        run: python -c "import sys; sys.path.insert(0, 'tests'); import framework; print('Loaded command:', framework.load_command())"
+      - name: Run Phase 0 official tests
+        run: python tests/run.py 0 -v
