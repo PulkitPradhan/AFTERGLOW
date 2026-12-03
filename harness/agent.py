@@ -1,9 +1,11 @@
 """Core bounded agent loop, shared execution budget, and conversation management."""
 
 from dataclasses import dataclass
+import time
 from typing import Any, Callable
 
 from harness.context import compact_messages
+from harness.events import EventBus
 from harness.llm import LLMClient, LLMError, TokenUsage
 from harness.skills import Skill, format_skills_for_system_prompt
 from harness.tools import ToolRegistry
@@ -86,6 +88,7 @@ class AgentRuntime:
         allowed_tools: set[str] | None = None,
         context_limit: int = 100_000,
         budget: ExecutionBudget | None = None,
+        events: EventBus | None = None,
         on_usage: Callable[[TokenUsage], None] | None = None,
     ) -> None:
         if not system_prompt.strip():
@@ -97,6 +100,7 @@ class AgentRuntime:
         self.allowed_tools = allowed_tools
         self.context_limit = context_limit
         self.budget = budget
+        self.events = events or EventBus()
         self.on_usage = on_usage
         self.messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt}
@@ -118,6 +122,7 @@ class AgentRuntime:
 
     def compact_now(self, force: bool = False) -> bool:
         """Compact conversation history if over context_limit (or forced)."""
+        before_count = len(self.messages)
         compacted, did_compact = compact_messages(
             self.messages,
             client=self.client,
@@ -126,6 +131,11 @@ class AgentRuntime:
         )
         if did_compact:
             self.messages = compacted
+            self.events.emit(
+                "context.compacted",
+                before_messages=before_count,
+                after_messages=len(compacted),
+            )
         return did_compact
 
     def run_turn(self, user_text: str) -> TurnResult:
@@ -138,7 +148,30 @@ class AgentRuntime:
         for step in range(1, self.max_steps + 1):
             if self.budget is not None:
                 self.budget.consume()
-            response = self.client.chat_completions(self.messages, tools=tool_schemas)
+            self.events.emit(
+                "llm.request",
+                step=step,
+                message_count=len(self.messages),
+                tool_count=len(tool_schemas),
+            )
+            req_started = time.monotonic()
+            try:
+                response = self.client.chat_completions(self.messages, tools=tool_schemas)
+            except LLMError as exc:
+                self.events.emit(
+                    "llm.error",
+                    duration_ms=(time.monotonic() - req_started) * 1000.0,
+                    status=exc.status,
+                )
+                raise
+            req_ms = (time.monotonic() - req_started) * 1000.0
+            self.events.emit(
+                "llm.response",
+                duration_ms=req_ms,
+                step=step,
+                has_tool_calls=bool(response.message.get("tool_calls")),
+                total_tokens=response.usage.total_tokens if response.usage else None,
+            )
             if response.usage is not None:
                 last_usage = response.usage
                 if self.on_usage is not None:
@@ -174,6 +207,7 @@ class AgentRuntime:
                         name,
                         raw_args,
                         allowed_tools=self.allowed_tools,
+                        call_id=call_id,
                     )
                 self.messages.append(
                     {

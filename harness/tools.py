@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import time
 from typing import Any, Callable
 
+from harness.events import EventBus
 from harness.permissions import PermissionPolicy
 from harness.skills import Skill, render_skill
 
@@ -76,9 +78,14 @@ class ToolSpec:
 class ToolRegistry:
     """Reusable tool registry and argument-validating dispatcher."""
 
-    def __init__(self, permission_policy: PermissionPolicy | None = None) -> None:
+    def __init__(
+        self,
+        permission_policy: PermissionPolicy | None = None,
+        events: EventBus | None = None,
+    ) -> None:
         self._tools: dict[str, ToolSpec] = {}
         self.permission_policy = permission_policy or PermissionPolicy(auto_approve=False)
+        self.events = events or EventBus()
 
     def register(self, spec: ToolSpec) -> None:
         self._tools[spec.name] = spec
@@ -99,33 +106,79 @@ class ToolRegistry:
         name: str,
         raw_arguments: str | dict[str, Any] | None,
         allowed_tools: set[str] | None = None,
+        call_id: str = "",
     ) -> str:
         """Parse arguments safely, validate required fields, enforce permissions, and execute tool."""
+        self.events.emit("tool.requested", tool=name, call_id=call_id)
         if allowed_tools is not None and name not in allowed_tools:
-            return f"Error: tool '{name}' is not permitted in this execution context."
+            err = f"Error: tool '{name}' is not permitted in this execution context."
+            self.events.emit("tool.failed", tool=name, call_id=call_id, reason="not_permitted")
+            return err
 
         spec = self._tools.get(name)
         if spec is None:
-            return f"Error: unknown tool '{name}'."
+            err = f"Error: unknown tool '{name}'."
+            self.events.emit("tool.failed", tool=name, call_id=call_id, reason="unknown_tool")
+            return err
 
         parsed_args, parse_err = self._parse_arguments(name, raw_arguments)
         if parse_err is not None:
+            self.events.emit("tool.failed", tool=name, call_id=call_id, reason="invalid_json")
             return parse_err
         assert parsed_args is not None
 
         validation_err = self._validate_arguments(spec, parsed_args)
         if validation_err is not None:
+            self.events.emit("tool.failed", tool=name, call_id=call_id, reason="invalid_args")
             return validation_err
 
+        if spec.requires_approval:
+            self.events.emit("permission.requested", tool=name, call_id=call_id)
         decision = self.permission_policy.check(spec.name, parsed_args, spec.requires_approval)
+        if spec.requires_approval:
+            self.events.emit(
+                "permission.granted" if decision.approved else "permission.denied",
+                tool=name,
+                call_id=call_id,
+                auto=self.permission_policy.auto_approve,
+            )
         if not decision.approved:
+            self.events.emit("tool.failed", tool=name, call_id=call_id, reason="permission_denied")
             return decision.reason
 
+        self.events.emit("tool.started", tool=name, call_id=call_id)
+        started = time.monotonic()
         try:
             result = spec.handler(parsed_args)
         except Exception as exc:
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            self.events.emit(
+                "tool.failed",
+                duration_ms=elapsed_ms,
+                tool=name,
+                call_id=call_id,
+                reason="exception",
+            )
             return f"Error running tool '{name}': {exc}"
-        return result if isinstance(result, str) else str(result)
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        out = result if isinstance(result, str) else str(result)
+        if out.startswith("Error"):
+            self.events.emit(
+                "tool.failed",
+                duration_ms=elapsed_ms,
+                tool=name,
+                call_id=call_id,
+                output_chars=len(out),
+            )
+        else:
+            self.events.emit(
+                "tool.completed",
+                duration_ms=elapsed_ms,
+                tool=name,
+                call_id=call_id,
+                output_chars=len(out),
+            )
+        return out
 
     @staticmethod
     def _parse_arguments(
@@ -396,9 +449,10 @@ def build_default_registry(
     command_timeout: float = 30.0,
     skills: dict[str, Skill] | None = None,
     subagent_runner: Callable[[str], str] | None = None,
+    events: EventBus | None = None,
 ) -> ToolRegistry:
     """Create a ToolRegistry populated with the core tools."""
-    registry = ToolRegistry(permission_policy=permission_policy)
+    registry = ToolRegistry(permission_policy=permission_policy, events=events)
     registry.register(make_read_file_tool(workspace))
     registry.register(make_write_file_tool(workspace))
     registry.register(make_run_command_tool(workspace, command_timeout=command_timeout))
