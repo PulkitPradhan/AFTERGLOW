@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 DEFAULT_COMMAND_TIMEOUT = 30.0
+DEFAULT_CONTEXT_LIMIT = 100_000
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,7 @@ class RuntimeConfig:
     workspace: Path
     auto_approve: bool = False
     command_timeout: float = DEFAULT_COMMAND_TIMEOUT
+    context_limit: int = DEFAULT_CONTEXT_LIMIT
 
 
 def load_dotenv(path: Path) -> None:
@@ -81,6 +83,13 @@ def load_config(workspace: Path | None = None, auto_approve: bool = False) -> Ru
         "LLM_COMMAND_TIMEOUT",
         DEFAULT_COMMAND_TIMEOUT,
     )
+    context_limit = int(
+        _parse_positive_float(
+            os.environ.get("LLM_CONTEXT_LIMIT", ""),
+            "LLM_CONTEXT_LIMIT",
+            float(DEFAULT_CONTEXT_LIMIT),
+        )
+    )
 
     return RuntimeConfig(
         base_url=base_url,
@@ -89,4 +98,5 @@ def load_config(workspace: Path | None = None, auto_approve: bool = False) -> Ru
         workspace=resolved_workspace,
         auto_approve=auto_approve,
         command_timeout=command_timeout,
+        context_limit=context_limit,
     )
