@@ -1,0 +1,62 @@
+"""Regression tests for Phase 0 configuration and LLM client."""
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from harness.config import load_config, load_dotenv
+from harness.llm import LLMClient, LLMError
+
+
+class ConfigAndLLMTests(unittest.TestCase):
+    def test_dotenv_preserves_existing_environment_variables(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "LLM_BASE_URL=https://dotenv.example/v1\n"
+                "LLM_API_KEY='dotenv-key'\n"
+                "LLM_MODEL=\"dotenv-model\"\n",
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "LLM_BASE_URL": "https://env.example/v1",
+                    "LLM_MODEL": "env-model",
+                },
+                clear=True,
+            ):
+                load_dotenv(env_file)
+                self.assertEqual(os.environ["LLM_BASE_URL"], "https://env.example/v1")
+                self.assertEqual(os.environ["LLM_MODEL"], "env-model")
+                self.assertEqual(os.environ["LLM_API_KEY"], "dotenv-key")
+
+    def test_load_config_requires_base_url_and_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ValueError):
+                    load_config(workspace=Path(tmp))
+
+    def test_parse_response_rejects_malformed_payloads(self) -> None:
+        with self.assertRaises(LLMError):
+            LLMClient._parse_response("not json")
+        with self.assertRaises(LLMError):
+            LLMClient._parse_response("{}")
+        with self.assertRaises(LLMError):
+            LLMClient._parse_response('{"choices": [{}]}')
+
+    def test_parse_response_extracts_message_and_usage(self) -> None:
+        resp = LLMClient._parse_response(
+            '{"choices": [{"message": {"role": "assistant", "content": "hi"}}], '
+            '"usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}}'
+        )
+        self.assertEqual(resp.message["content"], "hi")
+        self.assertIsNotNone(resp.usage)
+        assert resp.usage is not None
+        self.assertEqual(resp.usage.total_tokens, 7)
+
+
+if __name__ == "__main__":
+    unittest.main()
