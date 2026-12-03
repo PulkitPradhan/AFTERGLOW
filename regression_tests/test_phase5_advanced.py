@@ -50,6 +50,26 @@ class AdvancedRuntimeTests(unittest.TestCase):
         # Ensure no orphaned tool message exists in compacted history
         self.assertFalse(any(m.get("role") == "tool" for m in compacted))
 
+    def test_compacting_active_turn_keeps_original_user_and_latest_tool_pair(self) -> None:
+        messages = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "The exact task"},
+        ]
+        for call_id, output in [("older", "large result " * 300), ("latest", "short result")]:
+            messages.extend([
+                {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": call_id, "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }]},
+                {"role": "tool", "tool_call_id": call_id, "content": output},
+            ])
+        client = _FakeClient([LLMResponse({"role": "assistant", "content": "Earlier result."})])
+
+        compacted, did_compact = compact_messages(messages, client, context_limit=200)
+        self.assertTrue(did_compact)
+        self.assertEqual(compacted[-3:], [messages[1], *messages[-2:]])
+        self.assertNotIn(messages[3], compacted)
+
     def test_agents_md_symlink_escape_is_ignored_and_permissions_cannot_be_overridden(self) -> None:
         with tempfile.TemporaryDirectory() as outer:
             outer_path = Path(outer)
